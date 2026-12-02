@@ -64,20 +64,30 @@ actually running against what should be running:
   | Identifier | Compared |
   | --- | --- |
   | SMBIOS system UUID; system, baseboard, chassis and memory serials | `GetSystemFirmwareTable` against WMI `MSSmBios_RawSMBiosTables` |
-  | Disk serial | the storage descriptor (what `Win32_DiskDrive` shows) against the drive's own IDENTIFY data, NVMe or ATA, fetched now |
-  | MAC address | IP Helper against NDIS's current address; the current address against the permanent one, explained by the registry `NetworkAddress` override or Wi-Fi random addresses where they apply |
+  | Disk serial | the storage descriptor (what `Win32_DiskDrive` shows) against the drive's own IDENTIFY data, NVMe or ATA, fetched now, and against SCSI VPD page 0x80 |
+  | MAC address | IP Helper against NDIS's current address; the current address against the permanent one, explained by the registry `NetworkAddress` override or Wi-Fi random addresses where they apply; the node ID the kernel stamps into UUIDs (`NtAllocateUuids`) against every adapter |
+  | TPM endorsement key | the chip (`TPM2_ReadPublic`) against the registry cache and the manufacturer's EK certificate |
+  | Monitor | the EDID in the registry against WMI `WmiMonitorID` |
   | CPU | SMBIOS ProcessorID's signature against `CPUID` |
 
-  Two answers for the same SMBIOS field, disk serial or current MAC that
-  disagree are an alert. Everything with an honest explanation is a
-  warning or a note: a MAC that differs from the permanent one for a
-  reason Windows offers, a random Wi-Fi address that may be mid-change,
-  and a CPU signature mismatch (a hypervisor can mask `CPUID`).
+  Two answers for the same SMBIOS field, disk serial, current MAC or
+  monitor that disagree are an alert, and so is a cached TPM key that
+  differs from a chip and certificate that agree. Everything with an
+  honest explanation is a warning or a note: a MAC that differs from the
+  permanent one for a reason Windows offers, a random Wi-Fi address that
+  may be mid-change, a UUID node ID taken from an adapter since disabled,
+  a TPM reset Windows has not provisioned yet, and a CPU signature
+  mismatch (a hypervisor can mask `CPUID`).
   Placeholder serials (`Default string`,
   `To be filled by O.E.M.`, all zeros) are noted: they cannot identify
   the machine. The registry's own copy of the SMBIOS table
   (`mssmbios\Data\SMBiosData`) is deliberately *not* a view: Windows
   zeroes the UUID and empties the serials in it.
+
+  [docs/hwid-spoofing.md](docs/hwid-spoofing.md) lists every identifier a
+  ban system can read, what this check can and cannot catch, and the
+  defences that work against a complete spoofer (TPM attestation,
+  measured boot, plausibility scoring, account cost, ban waves).
 
 Every stage reports **what it examined**, not only what it objected to,
 and regions it could not validate are counted rather than passed over —
@@ -128,8 +138,9 @@ powershell -ExecutionPolicy Bypass -File tests\spoof-sim.ps1
 
 It builds the scanner with `--features spoof-sim`, a test-only build in
 which `RHOOK_SPOOF_SIM` alters one path's answer in memory (the SMBIOS
-UUID, a disk serial, a MAC, the CPUID signature) after it was read for
-real, as an incomplete spoofer would. Each scenario checks the alert,
+UUID, a disk serial in the descriptor or in VPD 0x80, a MAC, the UUID
+node ID, the cached TPM key, a monitor serial, the CPUID signature)
+after it was read for real, as an incomplete spoofer would. Each scenario checks the alert,
 the masking and the exit code; the last one checks that the normal
 build ignores the variable. Nothing on the machine is changed. See
 `src/hwid/sim.rs`.
@@ -183,9 +194,10 @@ Known limits:
   catalog-signed, which a `WinVerifyTrust` call on the file cannot see.
 - **The hardware check catches incomplete spoofers only.** One that
   answers every path consistently, patches the SMBIOS table before
-  Windows reads it, or changes the hardware itself passes. Reading a
-  disk's IDENTIFY data needs an administrator; without one the disks are
-  counted as not cross-checked. The ATA path is written against the SDK
+  Windows reads it, or changes the hardware itself passes; see
+  [docs/hwid-spoofing.md](docs/hwid-spoofing.md). Reading a disk's
+  IDENTIFY data or VPD page needs an administrator; without one those
+  comparisons are counted as not made. The ATA path is written against the SDK
   layout but has not yet run on a SATA disk — the test machine has only
   NVMe drives.
 - **Out of scope by construction:** external cheats that only read
@@ -208,8 +220,8 @@ Known limits:
    `VulnerableDriverBlocklistEnable = 0`), Secure Boot off, test signing
    on. A commercial cheat's setup guide asks for exactly these, so its
    loader can map an unsigned driver through a signed but vulnerable one
-   (BYOVD). Report them as a posture warning, the way Vanguard and FACEIT
-   refuse to run without HVCI and Secure Boot.
+   (BYOVD). Report them as a posture warning, the way some kernel
+   anti-cheats refuse to run without Secure Boot and TPM 2.0.
 
 ## License
 
