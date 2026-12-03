@@ -2,8 +2,9 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! The one WMI read this stage needs: the raw SMBIOS table from
-//! `root\WMI:MSSmBios_RawSMBiosTables`.
+//! WMI reads: the raw SMBIOS table from
+//! `root\WMI:MSSmBios_RawSMBiosTables`, and the monitors' identity from
+//! `root\WMI:WmiMonitorID` (see `monitors`).
 //!
 //! The raw table is read rather than `Win32_BaseBoard.SerialNumber` and
 //! its siblings so the comparison is byte-for-byte against the
@@ -19,7 +20,9 @@ use windows::Win32::System::Ole::{
     SafeArrayAccessData, SafeArrayGetLBound, SafeArrayGetUBound, SafeArrayUnaccessData,
 };
 use windows::Win32::System::Rpc::{RPC_C_AUTHN_WINNT, RPC_C_AUTHZ_NONE};
-use windows::Win32::System::Variant::{VARIANT, VT_ARRAY, VT_I4, VT_UI1, VT_UI4, VariantClear};
+use windows::Win32::System::Variant::{
+    VARIANT, VT_ARRAY, VT_BSTR, VT_I2, VT_I4, VT_UI1, VT_UI2, VT_UI4, VariantClear,
+};
 use windows::Win32::System::Wmi::{
     IWbemClassObject, IWbemLocator, WBEM_FLAG_FORWARD_ONLY, WBEM_FLAG_RETURN_IMMEDIATELY,
     WBEM_INFINITE, WbemLocator,
@@ -101,8 +104,69 @@ fn get_bytes(obj: &IWbemClassObject, name: windows::core::PCWSTR) -> Result<Vec<
     }
 }
 
-/// The SMBIOS table as WMI serves it.
-pub fn raw_smbios() -> Result<Table, String> {
+/// A string property (`VT_BSTR`).
+pub fn get_string(obj: &IWbemClassObject, name: windows::core::PCWSTR) -> Option<String> {
+    let v = get(obj, name).ok()?;
+    // SAFETY: `bstrVal` is read only when `vt` says it holds one.
+    unsafe {
+        let inner = &v.0.Anonymous.Anonymous;
+        (inner.vt == VT_BSTR).then(|| inner.Anonymous.bstrVal.to_string())
+    }
+}
+
+/// An array of small integers holding one character each -- how
+/// `WmiMonitorID` stores its strings (`uint16[]`, which WMI hands out as
+/// `VT_ARRAY | VT_I4`). NULs are padding and dropped.
+pub fn get_char_array(obj: &IWbemClassObject, name: windows::core::PCWSTR) -> Option<String> {
+    let v = get(obj, name).ok()?;
+    // SAFETY: as in `get_bytes`; the element width comes from `vt`.
+    unsafe {
+        let inner = &v.0.Anonymous.Anonymous;
+        let width = match inner.vt {
+            vt if vt == (VT_ARRAY | VT_I4) => 4,
+            vt if vt == (VT_ARRAY | VT_UI2) || vt == (VT_ARRAY | VT_I2) => 2,
+            vt if vt == (VT_ARRAY | VT_UI1) => 1,
+            _ => return None,
+        };
+        let psa: *const SAFEARRAY = inner.Anonymous.parray;
+        if psa.is_null() {
+            return None;
+        }
+        let lo = SafeArrayGetLBound(psa, 1).ok()?;
+        let hi = SafeArrayGetUBound(psa, 1).ok()?;
+        let len = (hi - lo + 1).max(0) as usize;
+        if len == 0 {
+            return Some(String::new());
+        }
+        let mut p: *mut core::ffi::c_void = core::ptr::null_mut();
+        SafeArrayAccessData(psa, &mut p).ok()?;
+        if p.is_null() {
+            let _ = SafeArrayUnaccessData(psa);
+            return None;
+        }
+        let out: String = (0..len)
+            .map(|i| match width {
+                4 => *(p as *const i32).add(i) as u32,
+                2 => *(p as *const u16).add(i) as u32,
+                _ => *(p as *const u8).add(i) as u32,
+            })
+            .filter(|&c| c != 0)
+            .filter_map(char::from_u32)
+            .collect();
+        let _ = SafeArrayUnaccessData(psa);
+        Some(out)
+    }
+}
+
+/// Run a WQL query in `namespace` and map every row with `f`.
+///
+/// COM is initialised and torn down around the call, and every interface
+/// is released before that, so the rows never outlive the apartment.
+pub fn query<T>(
+    namespace: &str,
+    wql: &str,
+    mut f: impl FnMut(&IWbemClassObject) -> Result<T, String>,
+) -> Result<Vec<T>, String> {
     unsafe {
         let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
         // RPC_E_CHANGED_MODE: COM is already up on this thread in another
@@ -128,7 +192,7 @@ pub fn raw_smbios() -> Result<Table, String> {
             .map_err(|e| format!("WbemLocator: {}", e.message()))?;
         let services = locator
             .ConnectServer(
-                &BSTR::from(r"ROOT\WMI"),
+                &BSTR::from(namespace),
                 &BSTR::new(),
                 &BSTR::new(),
                 &BSTR::new(),
@@ -136,7 +200,7 @@ pub fn raw_smbios() -> Result<Table, String> {
                 &BSTR::new(),
                 None,
             )
-            .map_err(|e| format!("ROOT\\WMI: {}", e.message()))?;
+            .map_err(|e| format!("{namespace}: {}", e.message()))?;
         CoSetProxyBlanket(
             &services,
             RPC_C_AUTHN_WINNT,
@@ -152,26 +216,43 @@ pub fn raw_smbios() -> Result<Table, String> {
         let rows = services
             .ExecQuery(
                 &BSTR::from("WQL"),
-                &BSTR::from("SELECT * FROM MSSmBios_RawSMBiosTables"),
+                &BSTR::from(wql),
                 WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY,
                 None,
             )
             .map_err(|e| format!("query: {}", e.message()))?;
 
-        let mut row = [None];
-        let mut returned = 0u32;
-        rows.Next(WBEM_INFINITE, &mut row, &mut returned)
-            .ok()
-            .map_err(|e| format!("query: {}", e.message()))?;
-        let Some(obj) = row[0].take().filter(|_| returned == 1) else {
-            return Err("MSSmBios_RawSMBiosTables returned no instance".into());
-        };
-
-        let data = get_bytes(&obj, w!("SMBiosData"))?;
-        Ok(Table {
-            major: get_u8(&obj, w!("SmbiosMajorVersion")).unwrap_or(0),
-            minor: get_u8(&obj, w!("SmbiosMinorVersion")).unwrap_or(0),
-            data,
-        })
+        let mut out = Vec::new();
+        loop {
+            let mut row = [None];
+            let mut returned = 0u32;
+            rows.Next(WBEM_INFINITE, &mut row, &mut returned)
+                .ok()
+                .map_err(|e| format!("query: {}", e.message()))?;
+            match row[0].take().filter(|_| returned == 1) {
+                Some(obj) => out.push(f(&obj)?),
+                None => break,
+            }
+        }
+        Ok(out)
     }
+}
+
+/// The SMBIOS table as WMI serves it.
+pub fn raw_smbios() -> Result<Table, String> {
+    let mut tables = query(
+        r"ROOT\WMI",
+        "SELECT * FROM MSSmBios_RawSMBiosTables",
+        |obj| {
+            Ok(Table {
+                major: get_u8(obj, w!("SmbiosMajorVersion")).unwrap_or(0),
+                minor: get_u8(obj, w!("SmbiosMinorVersion")).unwrap_or(0),
+                data: get_bytes(obj, w!("SMBiosData"))?,
+            })
+        },
+    )?;
+    if tables.is_empty() {
+        return Err("MSSmBios_RawSMBiosTables returned no instance".into());
+    }
+    Ok(tables.swap_remove(0))
 }

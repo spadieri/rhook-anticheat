@@ -18,13 +18,22 @@
 //! visible from user mode without knowing anything about the spoofer:
 //!
 //! - SMBIOS: the firmware-table API and WMI (`smbios`, `wmi`).
-//! - Disks: the storage descriptor, and the drive's IDENTIFY data fetched
-//!   now (`disks`).
+//! - Disks: the storage descriptor, the drive's IDENTIFY data fetched
+//!   now, and SCSI VPD page 0x80 (`disks`).
 //! - Network: the current MAC from IP Helper and from the driver, the
-//!   permanent MAC, and the registry override (`nics`).
+//!   permanent MAC, the registry override, and the node ID the kernel
+//!   stamps into UUIDs (`nics`).
+//! - TPM: the endorsement key from the chip, the registry cache and the
+//!   manufacturer's certificate (`tpm`).
+//! - Monitors: the EDID in the registry against WMI (`monitors`).
 //! - CPU: SMBIOS type 4's ProcessorID against the processor's own
 //!   CPUID. ProcessorID is not an identity -- every CPU of a model and
 //!   stepping shares it -- but tools sold as "HWID changers" rewrite it.
+//!
+//! Not compared, because there is no second path to compare against or no
+//! stable value: GPU identifiers (the DXGI LUID changes at every boot),
+//! the router's MAC, and UEFI variables. `docs/hwid-spoofing.md` covers
+//! what they are worth and how to defend against a complete spoofer.
 //!
 //! A *complete* spoofer -- one that answers every path consistently, or
 //! patches the firmware table before Windows reads it -- passes. So does
@@ -37,10 +46,12 @@
 //! signature a hypervisor masks) is a warning or a note.
 
 mod disks;
+mod monitors;
 mod nics;
 #[cfg(feature = "spoof-sim")]
 mod sim;
 mod smbios;
+mod tpm;
 mod wmi;
 
 use std::collections::BTreeMap;
@@ -144,6 +155,8 @@ pub fn check(log: &mut Log) {
     check_smbios(log);
     check_disks(log);
     check_nics(log);
+    check_tpm(log);
+    check_monitors(log);
 }
 
 // ---- SMBIOS ----------------------------------------------------------
@@ -288,9 +301,17 @@ fn check_smbios(log: &mut Log) {
 
 // ---- disks -----------------------------------------------------------
 
+/// Tally of one comparison path across disks.
+#[derive(Default)]
+struct Tally {
+    agree: usize,
+    disagree: usize,
+    unchecked: usize,
+}
+
 fn check_disks(log: &mut Log) {
     let found = disks::scan();
-    let (mut agree, mut disagree, mut unchecked) = (0, 0, 0);
+    let (mut identify, mut vpd) = (Tally::default(), Tally::default());
     for d in &found {
         let what = format!("disk {} ({}, {})", d.index, d.bus, d.model);
         let serial = d.serial.as_deref().unwrap_or("");
@@ -299,39 +320,51 @@ fn check_disks(log: &mut Log) {
         } else {
             mask(serial)
         };
-        match &d.second {
-            disks::Second::Agree => {
-                agree += 1;
-                log.debug(format!(
-                    "  {what}: serial {shown}, the drive's IDENTIFY data agrees"
-                ));
-            }
-            disks::Second::Disagree(other) => {
-                disagree += 1;
-                log.alert(format!(
-                    "{what}: the storage descriptor reports serial {shown}, the drive itself says {} ({})",
-                    mask(other),
-                    first_diff(serial, other)
-                ));
-            }
-            disks::Second::NotChecked(why) => {
-                unchecked += 1;
-                log.debug(format!(
-                    "  {what}: serial {shown}, NOT cross-checked: {why}"
-                ));
+        for (path, second, tally) in [
+            ("the drive's IDENTIFY data", &d.identify, &mut identify),
+            ("SCSI VPD page 0x80", &d.vpd, &mut vpd),
+        ] {
+            match second {
+                disks::Second::Agree => {
+                    tally.agree += 1;
+                    log.debug(format!("  {what}: serial {shown}, {path} agrees"));
+                }
+                disks::Second::Disagree(other) => {
+                    tally.disagree += 1;
+                    log.alert(format!(
+                        "{what}: the storage descriptor reports serial {shown}, {path} says {} ({})",
+                        mask(other),
+                        first_diff(serial, other)
+                    ));
+                }
+                disks::Second::NotChecked(why) => {
+                    tally.unchecked += 1;
+                    log.debug(format!(
+                        "  {what}: serial {shown}, NOT compared with {path}: {why}"
+                    ));
+                }
             }
         }
         if d.serial.is_some() && placeholder(serial) {
             log.info(format!("{what}: serial is a placeholder ({shown})"));
         }
     }
+    let line = |t: &Tally| {
+        format!(
+            "{} agree, {} disagree, {} not compared",
+            t.agree, t.disagree, t.unchecked
+        )
+    };
     log.info(format!(
-        "disks: {} examined, {agree} agree with the drive, {disagree} disagree, {unchecked} not cross-checked",
-        found.len()
+        "disks: {} examined -- IDENTIFY: {}; SCSI VPD 0x80: {}",
+        found.len(),
+        line(&identify),
+        line(&vpd)
     ));
-    if unchecked > 0 {
+    if identify.unchecked + vpd.unchecked > 0 {
         log.warn(format!(
-            "disks: {unchecked} disk(s) could not be cross-checked, coverage is incomplete (see --verbose)"
+            "disks: {} comparison(s) could not be made, coverage is incomplete (see --verbose)",
+            identify.unchecked + vpd.unchecked
         ));
     }
 }
@@ -345,8 +378,8 @@ fn mask_mac(m: &nics::Mac) -> String {
 }
 
 fn check_nics(log: &mut Log) {
-    let adapters = match nics::scan() {
-        Ok(a) => a,
+    let nics::Scan { adapters, others } = match nics::scan() {
+        Ok(s) => s,
         Err(e) => {
             log.warn(format!(
                 "nics: adapters could not be listed, nothing was checked: {e}"
@@ -428,6 +461,210 @@ fn check_nics(log: &mut Log) {
     log.info(format!(
         "nics: {} Ethernet/Wi-Fi adapter(s), {compared} compared against their permanent address, {unchecked} could not be",
         adapters.len()
+    ));
+
+    // ---- the kernel's UUID node ID ---------------------------------------
+    match nics::uuid_seed() {
+        #[allow(unused_mut)]
+        Ok(mut seed) => {
+            #[cfg(feature = "spoof-sim")]
+            sim::uuid_seed(&mut seed);
+            let owner = adapters
+                .iter()
+                .find(|a| a.current == seed || a.permanent.as_ref().is_ok_and(|p| *p == seed))
+                .map(|a| a.name.as_str())
+                .or_else(|| {
+                    others
+                        .iter()
+                        .find(|(_, m)| *m == seed)
+                        .map(|(n, _)| n.as_str())
+                });
+            match owner {
+                Some(name) => log.info(format!(
+                    "nics: the UUID node ID {} is the address of \"{name}\"",
+                    mask_mac(&seed)
+                )),
+                None => log.warn(format!(
+                    "nics: the UUID node ID {} (NtAllocateUuids) is not the address of any adapter -- the adapter it was taken from at boot now reports another address (a spoofer), or was disabled or removed since",
+                    mask_mac(&seed)
+                )),
+            }
+        }
+        Err(e) => log.debug(format!("  nics: UUID node ID not read, NOT compared: {e}")),
+    }
+}
+
+// ---- TPM endorsement key ---------------------------------------------
+
+fn check_tpm(log: &mut Log) {
+    let chip = tpm::from_chip();
+    #[allow(unused_mut)]
+    let mut cache = tpm::from_registry();
+    #[cfg(feature = "spoof-sim")]
+    if let Ok(m) = &mut cache {
+        sim::tpm_cache(m);
+    }
+    let certs = tpm::from_certificates().unwrap_or_else(|e| {
+        log.debug(format!("  tpm: {e}"));
+        Vec::new()
+    });
+    let fp = |m: &tpm::Modulus| mask(&tpm::fingerprint(m));
+    let certified = |m: &tpm::Modulus| certs.iter().any(|c| c == m);
+
+    match (&chip, &cache) {
+        (Err(a), Err(b)) => {
+            log.info(format!(
+                "tpm: no endorsement key readable, NOT checked (chip: {a}; registry: {b})"
+            ));
+            return;
+        }
+        // Common and honest: an ECC-only TPM, or an RSA EK Windows never
+        // persisted at 0x81010001.
+        (Ok(c), Err(e)) | (Err(e), Ok(c)) => {
+            let (have, missing) = if chip.is_ok() {
+                ("the chip", "the registry cache")
+            } else {
+                ("the registry cache", "the chip")
+            };
+            log.info(format!(
+                "tpm: EK {} read from {have} only; {missing} could not be read ({e}), so it was NOT cross-checked",
+                fp(c)
+            ));
+        }
+        (Ok(c), Ok(r)) if c == r => log.debug(format!(
+            "  tpm: chip and registry cache hold the same EK {}",
+            fp(c)
+        )),
+        (Ok(c), Ok(r)) => {
+            // Windows writes the cache from the chip and fetches the
+            // certificate for the chip's key. A TPM reset (a firmware TPM
+            // after a CPU or BIOS change) gives the chip a new key while
+            // the cache and certificate still hold the old one until
+            // Windows provisions it again -- so only the opposite case,
+            // a cache that differs from a chip and certificate that agree,
+            // has no honest explanation.
+            match (certified(c), certified(r)) {
+                (true, false) => log.alert(format!(
+                    "tpm: the registry cache holds EK {}, but the chip and its certificate hold {} -- the cache was edited",
+                    fp(r),
+                    fp(c)
+                )),
+                (false, true) => log.warn(format!(
+                    "tpm: the chip answers EK {}, while the registry cache and the certificate hold {} -- a TPM reset Windows has not provisioned yet, or the chip's answer is being intercepted",
+                    fp(c),
+                    fp(r)
+                )),
+                (true, true) => log.warn(format!(
+                    "tpm: the chip answers EK {}, the registry cache holds {}, and a certificate is cached for each -- a TPM reset with the old certificate left behind and the cache not yet refreshed",
+                    fp(c),
+                    fp(r)
+                )),
+                (false, false) => log.warn(format!(
+                    "tpm: the chip answers EK {}, the registry cache holds {}, and no cached certificate matches either -- a TPM reset since Windows provisioned it, or both were rewritten",
+                    fp(c),
+                    fp(r)
+                )),
+            }
+            return;
+        }
+    }
+
+    // The views that could be read agree; now the certificate.
+    if let Ok(k) = chip.as_ref().or(cache.as_ref()) {
+        let views = usize::from(chip.is_ok()) + usize::from(cache.is_ok());
+        if certs.is_empty() {
+            log.info(format!(
+                "tpm: EK {} read from {views} view(s); no RSA EK certificate cached to compare it with",
+                fp(k)
+            ));
+        } else if certified(k) {
+            log.info(format!(
+                "tpm: EK {} agrees across {} view(s), and its manufacturer certificate matches",
+                fp(k),
+                views + 1
+            ));
+        } else if views == 2 {
+            log.warn(format!(
+                "tpm: chip and registry cache agree on EK {}, but none of the {} cached certificate(s) is for it -- a stale certificate after a TPM reset, or an edited store",
+                fp(k),
+                certs.len()
+            ));
+        } else {
+            log.info(format!(
+                "tpm: none of the {} cached certificate(s) is for EK {}, read from one view only",
+                certs.len(),
+                fp(k)
+            ));
+        }
+    }
+}
+
+// ---- monitors --------------------------------------------------------
+
+fn check_monitors(log: &mut Log) {
+    #[allow(unused_mut)]
+    let mut found = match monitors::scan() {
+        Ok(m) => m,
+        Err(e) => {
+            log.warn(format!(
+                "monitors: WMI could not list them, nothing was checked: {e}"
+            ));
+            return;
+        }
+    };
+    #[cfg(feature = "spoof-sim")]
+    if let Some(m) = found.first_mut() {
+        sim::edid_serial(&mut m.wmi.serial);
+    }
+    let (mut agree, mut disagree, mut unchecked) = (0, 0, 0);
+    for m in &found {
+        let what = format!("monitor {}", m.instance);
+        let reg = match &m.registry {
+            Ok(r) => r,
+            Err(e) => {
+                unchecked += 1;
+                log.debug(format!("  {what}: NOT compared: {e}"));
+                continue;
+            }
+        };
+        let w = &m.wmi;
+        let mut diffs = Vec::new();
+        if reg.manufacturer != w.manufacturer {
+            diffs.push(format!(
+                "manufacturer \"{}\" vs \"{}\"",
+                reg.manufacturer, w.manufacturer
+            ));
+        }
+        if !reg.product.eq_ignore_ascii_case(&w.product) {
+            diffs.push(format!("product \"{}\" vs \"{}\"", reg.product, w.product));
+        }
+        if reg.serial != w.serial {
+            diffs.push(format!(
+                "serial {} vs {} ({})",
+                mask(&reg.serial),
+                mask(&w.serial),
+                first_diff(&reg.serial, &w.serial)
+            ));
+        }
+        if diffs.is_empty() {
+            agree += 1;
+            log.debug(format!(
+                "  {what}: {} {} serial {}, registry EDID and WMI agree",
+                reg.manufacturer,
+                reg.product,
+                mask(&reg.serial)
+            ));
+        } else {
+            disagree += 1;
+            log.alert(format!(
+                "{what}: the registry EDID and WMI disagree -- {}",
+                diffs.join("; ")
+            ));
+        }
+    }
+    log.info(format!(
+        "monitors: {} connected, {agree} agree between registry EDID and WMI, {disagree} disagree, {unchecked} not compared",
+        found.len()
     ));
 }
 

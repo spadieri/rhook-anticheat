@@ -63,20 +63,34 @@ $scenarios = @(
        Must = @('\[ALERT\] smbios: system UUID .* differs -- the firmware-table API says [0-9A-F]{2}\*+[0-9A-F]{2} .* WMI says')
        MustNot = @('\[ALERT\] (disk|nic)') }
     @{ Name = 'disk'; Sim = 'disk'; Exit = 1; NeedsAdmin = $true
-       Must = @('\[ALERT\] disk \d+ .*storage descriptor reports serial \S{2}\*+\S{2} .*the drive itself says \S{2}\*+\S{2}')
-       MustNot = @('\[ALERT\] (smbios|nic)') }
+       Must = @('\[ALERT\] disk \d+ .*storage descriptor reports serial \S{2}\*+\S{2} .*the drive''s IDENTIFY data says \S{2}\*+\S{2}',
+                '\[ALERT\] disk \d+ .*storage descriptor reports serial \S{2}\*+\S{2} .*SCSI VPD page 0x80 says \S{2}\*+\S{2}')
+       MustNot = @('\[ALERT\] (smbios|nic|tpm|monitor)') }
+    @{ Name = 'vpd'; Sim = 'vpd'; Exit = 1; NeedsAdmin = $true
+       Must = @('\[ALERT\] disk \d+ .*SCSI VPD page 0x80 says')
+       MustNot = @('IDENTIFY data says', '\[ALERT\] (smbios|nic|tpm|monitor)') }
     @{ Name = 'mac'; Sim = 'mac'; Exit = 1
        Must = @('\[ALERT\] nic .*IP Helper reports [0-9A-F]{2}-[0-9A-F]{2}-[0-9A-F]{2}-\*\*-\*\*-[0-9A-F]{2}, NDIS reports',
                 '\[WARN \] nic .*differs from the card''s own address')
-       MustNot = @('\[ALERT\] (smbios|disk)') }
+       MustNot = @('\[ALERT\] (smbios|disk|tpm|monitor)') }
+    @{ Name = 'uuid'; Sim = 'uuid'; Exit = 0
+       Must = @('\[WARN \] nics: the UUID node ID [0-9A-F]{2}-[0-9A-F]{2}-[0-9A-F]{2}-\*\*-\*\*-[0-9A-F]{2} \(NtAllocateUuids\) is not the address of any adapter')
+       MustNot = @('\[ALERT\]') }
+    @{ Name = 'tpm'; Sim = 'tpm'; Exit = 1
+       Must = @('\[ALERT\] tpm: the registry cache holds EK [0-9a-f]{2}\*+[0-9a-f]{2} .*the chip and its certificate hold .*the cache was edited')
+       MustNot = @('\[ALERT\] (smbios|disk|nic|monitor)') }
+    @{ Name = 'edid'; Sim = 'edid'; Exit = 1
+       Must = @('\[ALERT\] monitor DISPLAY\\.* the registry EDID and WMI disagree -- serial')
+       MustNot = @('\[ALERT\] (smbios|disk|nic|tpm)') }
     @{ Name = 'cpu'; Sim = 'cpu'; Exit = 0
        Must = @('\[WARN \] cpu: .*CPUID says 0x[0-9A-F]{8}')
        MustNot = @('\[ALERT\]') }
-    @{ Name = 'all'; Sim = 'smbios,disk,mac,cpu'; Exit = 1
-       Must = @('spoof-sim: simulating a spoofer on smbios, disk, mac, cpu', '\[ALERT\] smbios', '\[ALERT\] nic', '\[WARN \] cpu')
+    @{ Name = 'all'; Sim = 'smbios,disk,vpd,mac,uuid,tpm,edid,cpu'; Exit = 1
+       Must = @('spoof-sim: simulating a spoofer on smbios, disk, vpd, mac, uuid, tpm, edid, cpu',
+                '\[ALERT\] smbios', '\[ALERT\] nic', '\[ALERT\] tpm', '\[ALERT\] monitor', '\[WARN \] nics: the UUID', '\[WARN \] cpu')
        MustNot = @() }
     # The shipped build has no simulation code: the variable must do nothing.
-    @{ Name = 'plain build ignores the variable'; Sim = 'smbios,disk,mac,cpu'; Exit = 0; Plain = $true
+    @{ Name = 'plain build ignores the variable'; Sim = 'smbios,disk,vpd,mac,uuid,tpm,edid,cpu'; Exit = 0; Plain = $true
        Must = @('smbios: \d+ identity field\(s\) in 2 view\(s\) of the table, 0 disagreement\(s\)')
        MustNot = @('\[ALERT\]', 'spoof-sim') }
 )

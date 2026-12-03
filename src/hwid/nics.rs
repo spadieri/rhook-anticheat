@@ -81,6 +81,42 @@ pub struct Adapter {
     pub override_addr: Option<Mac>,
 }
 
+/// `NtAllocateUuids`: `(Time, Range, Sequence, Seed[6]) -> NTSTATUS`.
+type NtAllocateUuids = unsafe extern "system" fn(*mut i64, *mut u32, *mut u32, *mut u8) -> i32;
+
+/// The node ID the kernel stamps into every time-based (version 1) UUID
+/// it hands out: the MAC address of a network adapter, picked once at
+/// boot. One more place an adapter's address shows up, and one most
+/// spoofers leave alone, because nothing reads it but RPC.
+pub fn uuid_seed() -> Result<Mac, String> {
+    use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+    use windows::core::{s, w};
+    // SAFETY: ntdll is always mapped; the export has the signature above,
+    // and every out pointer is valid for the call.
+    unsafe {
+        let ntdll = GetModuleHandleW(w!("ntdll.dll")).map_err(|e| e.message())?;
+        let f =
+            GetProcAddress(ntdll, s!("NtAllocateUuids")).ok_or("NtAllocateUuids not exported")?;
+        let f: NtAllocateUuids = core::mem::transmute(f);
+        let (mut time, mut range, mut seq, mut seed) = (0i64, 0u32, 0u32, [0u8; 6]);
+        let status = f(&mut time, &mut range, &mut seq, seed.as_mut_ptr());
+        // Success and informational codes are both >= 0;
+        // RPC_NT_UUID_LOCAL_ONLY is one, and still carries the seed.
+        if status < 0 {
+            return Err(format!("NtAllocateUuids failed: 0x{:08X}", status as u32));
+        }
+        if seed.iter().all(|&b| b == 0) {
+            return Err("no node ID (no adapter at boot)".into());
+        }
+        // RFC 4122: a node ID that is not an IEEE address is random with
+        // the multicast bit set, and names no adapter.
+        if seed[0] & 0x01 != 0 {
+            return Err("the node ID is random, not an adapter's address".into());
+        }
+        Ok(seed)
+    }
+}
+
 struct Handle(HANDLE);
 
 impl Drop for Handle {
@@ -212,10 +248,18 @@ fn pwstr(p: windows::core::PWSTR) -> String {
     unsafe { p.to_string() }.unwrap_or_default()
 }
 
-/// Every Ethernet and Wi-Fi adapter with a 6-byte hardware address.
-/// Tunnels, loopback and other link types have no burned-in address to
-/// compare against.
-pub fn scan() -> Result<Vec<Adapter>, String> {
+/// What the adapter walk found.
+pub struct Scan {
+    /// Every Ethernet and Wi-Fi adapter with a 6-byte hardware address,
+    /// with all its views. Tunnels, loopback and other link types have no
+    /// burned-in address to compare against.
+    pub adapters: Vec<Adapter>,
+    /// The 6-byte addresses of every other interface, by name: not
+    /// compared, but the UUID node ID may have been taken from one.
+    pub others: Vec<(String, Mac)>,
+}
+
+pub fn scan() -> Result<Scan, String> {
     // Not GAA_FLAG_INCLUDE_ALL_INTERFACES: that adds an interface per NDIS
     // filter bound to each adapter (WFP, QoS...), which repeat the
     // adapter's address and have no device object of their own.
@@ -251,14 +295,19 @@ pub fn scan() -> Result<Vec<Adapter>, String> {
 
     let overrides = registry_overrides();
     let mut out = Vec::new();
+    let mut others = Vec::new();
     let mut p = buf.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
     while !p.is_null() {
         // SAFETY: a linked list inside `buf`, which outlives the walk.
         let a = unsafe { &*p };
         p = a.Next;
-        if a.PhysicalAddressLength != 6
-            || !(a.IfType == IF_TYPE_ETHERNET_CSMACD || a.IfType == IF_TYPE_IEEE80211)
-        {
+        if a.PhysicalAddressLength != 6 {
+            continue;
+        }
+        if !(a.IfType == IF_TYPE_ETHERNET_CSMACD || a.IfType == IF_TYPE_IEEE80211) {
+            let mut m = [0u8; 6];
+            m.copy_from_slice(&a.PhysicalAddress[..6]);
+            others.push((pwstr(a.FriendlyName), m));
             continue;
         }
         let mut current = [0u8; 6];
@@ -283,7 +332,10 @@ pub fn scan() -> Result<Vec<Adapter>, String> {
             override_addr,
         });
     }
-    Ok(out)
+    Ok(Scan {
+        adapters: out,
+        others,
+    })
 }
 
 #[cfg(test)]

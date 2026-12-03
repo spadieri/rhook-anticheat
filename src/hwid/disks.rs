@@ -2,7 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Each physical disk's serial number, read two ways.
+//! Each physical disk's serial number, read three ways.
 //!
 //! - **Storage descriptor** -- `IOCTL_STORAGE_QUERY_PROPERTY` with
 //!   `StorageDeviceProperty`. What `Win32_DiskDrive.SerialNumber`, Disk
@@ -13,13 +13,23 @@
 //!   Controller through the protocol-specific property query, or ATA
 //!   IDENTIFY DEVICE through `SMART_RCV_DRIVE_DATA`. Both go out to the
 //!   device on every call.
+//! - **SCSI INQUIRY, Unit Serial Number page (VPD 0x80)** -- through
+//!   `IOCTL_SCSI_PASS_THROUGH`. It enters the disk driver through the same
+//!   `IRP_MJ_DEVICE_CONTROL` as the descriptor query, but it is a
+//!   different request: storport answers the descriptor from the identity
+//!   it cached when the device started, while the pass-through goes down
+//!   to the miniport, which translates it for NVMe and SATA drives. A hook
+//!   that filters on the descriptor's property ID lets it through. Only
+//!   compared for NVMe, SATA/ATA, SAS and SCSI disks: on USB the
+//!   descriptor holds the bridge's serial and VPD 0x80 often the drive's,
+//!   and they legitimately differ.
 //!
 //! A spoofer that rewrites the descriptor (the common one: a hook on the
 //! disk driver's `IRP_MJ_DEVICE_CONTROL` for that one property) and not
-//! the pass-through path disagrees with itself here. One that answers
-//! every query consistently, or reflashes the drive, does not.
+//! the other paths disagrees with itself here. One that answers every
+//! query consistently, or reflashes the drive, does not.
 //!
-//! Both IDENTIFY paths need an administrator. Without one, or for a bus
+//! The IDENTIFY and SCSI paths need an administrator. Without one, or for a bus
 //! with no IDENTIFY path here (USB bridges, RAID volumes, virtual disks),
 //! the disk is counted as examined but not cross-checked.
 
@@ -53,7 +63,9 @@ const QUERY_HEADER_LEN: usize = 8;
 const DATA_DESCRIPTOR_HEADER_LEN: usize = 8;
 const NVME_IDENTIFY_LEN: usize = 4096;
 
+const BUS_SCSI: u32 = 1;
 const BUS_ATA: u32 = 3;
+const BUS_SAS: u32 = 10;
 const BUS_SATA: u32 = 11;
 const BUS_NVME: u32 = 17;
 
@@ -99,7 +111,118 @@ pub struct Disk {
     pub model: String,
     /// Serial from the storage descriptor, as reported.
     pub serial: Option<String>,
-    pub second: Second,
+    /// The drive's IDENTIFY data against the descriptor.
+    pub identify: Second,
+    /// SCSI VPD page 0x80 against the descriptor.
+    pub vpd: Second,
+}
+
+/// `IOCTL_SCSI_PASS_THROUGH`: `CTL_CODE(IOCTL_SCSI_BASE, 0x0401,
+/// METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS)`.
+const IOCTL_SCSI_PASS_THROUGH: u32 = 0x0004_D004;
+const SCSI_IOCTL_DATA_IN: u8 = 1;
+const SCSIOP_INQUIRY: u8 = 0x12;
+const VPD_SERIAL_NUMBER: u8 = 0x80;
+const VPD_LEN: usize = 255;
+
+/// `SCSI_PASS_THROUGH`, laid out by the compiler from the SDK field list
+/// so the `ULONG_PTR` padding is right for the target.
+#[repr(C)]
+struct ScsiPassThrough {
+    length: u16,
+    scsi_status: u8,
+    path_id: u8,
+    target_id: u8,
+    lun: u8,
+    cdb_length: u8,
+    sense_info_length: u8,
+    data_in: u8,
+    data_transfer_length: u32,
+    time_out_value: u32,
+    data_buffer_offset: usize,
+    sense_info_offset: u32,
+    cdb: [u8; 16],
+}
+
+/// The request with its sense and data buffers behind it, in one block:
+/// `METHOD_BUFFERED` copies exactly this many bytes each way.
+#[repr(C)]
+struct SptWithBuffers {
+    spt: ScsiPassThrough,
+    sense: [u8; 32],
+    data: [u8; VPD_LEN],
+}
+
+/// The Unit Serial Number VPD page through SCSI pass-through: the raw
+/// serial bytes, padding included.
+fn vpd_serial(h: &Handle) -> windows::core::Result<Vec<u8>> {
+    // SAFETY: plain-old-data, all-zero is a valid starting state.
+    let mut req: SptWithBuffers = unsafe { core::mem::zeroed() };
+    req.spt.length = size_of::<ScsiPassThrough>() as u16;
+    req.spt.cdb_length = 6;
+    req.spt.sense_info_length = req.sense.len() as u8;
+    req.spt.data_in = SCSI_IOCTL_DATA_IN;
+    req.spt.data_transfer_length = VPD_LEN as u32;
+    req.spt.time_out_value = 5;
+    req.spt.data_buffer_offset = core::mem::offset_of!(SptWithBuffers, data);
+    req.spt.sense_info_offset = core::mem::offset_of!(SptWithBuffers, sense) as u32;
+    // INQUIRY, EVPD=1, page 0x80, allocation length 255.
+    req.spt.cdb[..6].copy_from_slice(&[SCSIOP_INQUIRY, 1, VPD_SERIAL_NUMBER, 0, VPD_LEN as u8, 0]);
+
+    let mut got = 0u32;
+    let size = size_of::<SptWithBuffers>() as u32;
+    let p = (&mut req as *mut SptWithBuffers).cast();
+    // SAFETY: the same block is the input and the output, `size` bytes.
+    unsafe {
+        DeviceIoControl(
+            h.0,
+            IOCTL_SCSI_PASS_THROUGH,
+            Some(p),
+            size,
+            Some(p),
+            size,
+            Some(&mut got),
+            None,
+        )
+    }?;
+    let invalid =
+        |m: &str| windows::core::Error::new(windows::core::HRESULT(0x8007_000Du32 as i32), m);
+    if req.spt.scsi_status != 0 {
+        return Err(invalid(&format!(
+            "SCSI status 0x{:02X}",
+            req.spt.scsi_status
+        )));
+    }
+    parse_vpd80(&req.data, req.spt.data_transfer_length as usize)
+        .map(<[u8]>::to_vec)
+        .map_err(invalid)
+}
+
+/// The serial in a Unit Serial Number page, of which `transferred` bytes
+/// arrived.
+///
+/// Header: peripheral qualifier and type, page code, page length
+/// (big-endian). A device that ignores EVPD returns standard INQUIRY data
+/// instead, whose byte 1 is 0x80 on any removable device and whose byte 2
+/// is the SPC version -- so all of the header is checked, and the page
+/// must fit in what was transferred.
+fn parse_vpd80(d: &[u8], transferred: usize) -> Result<&[u8], &'static str> {
+    if d.len() < 4 {
+        return Err("short VPD page");
+    }
+    let len = u16::from_be_bytes([d[2], d[3]]) as usize;
+    if d[0] & 0xE0 != 0
+        || d[1] != VPD_SERIAL_NUMBER
+        || d[2] != 0
+        || 4 + len > transferred.min(d.len())
+    {
+        return Err("not a Unit Serial Number page");
+    }
+    let serial = &d[4..4 + len];
+    if !serial.iter().all(|&b| b == 0 || (0x20..0x7F).contains(&b)) {
+        return Err("the serial is not printable ASCII");
+    }
+    Ok(serial)
 }
 
 struct Handle(HANDLE);
@@ -326,21 +449,43 @@ fn reason(e: &windows::core::Error) -> String {
     }
 }
 
-/// Compare the descriptor serial with what the drive says now.
-fn cross_check(index: u32, bus: u32, serial: &str) -> Second {
-    let path = format!(r"\\.\PhysicalDrive{index}");
-    let h = match open(&path, GENERIC_READ.0 | GENERIC_WRITE.0) {
-        Ok(h) => h,
-        Err(e) => {
-            return Second::NotChecked(format!("cannot open for pass-through: {}", reason(&e)));
+/// Compare the descriptor serial with the VPD 0x80 page.
+fn cross_check_vpd(h: &Handle, bus: u32, serial: &str) -> Second {
+    if !matches!(bus, BUS_NVME | BUS_ATA | BUS_SATA | BUS_SAS | BUS_SCSI) {
+        return Second::NotChecked(format!(
+            "VPD 0x80 is not comparable on a {} disk",
+            bus_name(bus)
+        ));
+    }
+    match vpd_serial(h) {
+        Ok(raw) => {
+            // A SATA drive's serial may reach either path in either ATA
+            // byte order, as in the IDENTIFY comparison.
+            #[allow(unused_mut)]
+            let mut readings: Vec<String> = if matches!(bus, BUS_ATA | BUS_SATA) {
+                // The translation layer normally returns logical order, so
+                // that one comes first and is what a disagreement shows.
+                let [swapped, as_sent] = ata_forms(&raw);
+                vec![as_sent, swapped]
+            } else {
+                vec![ascii_field(&raw)]
+            };
+            #[cfg(feature = "spoof-sim")]
+            readings.iter_mut().for_each(super::sim::vpd_serial);
+            compare(serial, &readings)
         }
-    };
+        Err(e) => Second::NotChecked(format!("SCSI VPD 0x80: {}", reason(&e))),
+    }
+}
+
+/// Compare the descriptor serial with what the drive says now.
+fn cross_check(h: &Handle, index: u32, bus: u32, serial: &str) -> Second {
     match bus {
         BUS_NVME => {
             if let Some(want) = eui_form(serial) {
                 // The descriptor carries a namespace identifier, so that
                 // is what to fetch: NGUID at 104, EUI-64 at 120.
-                return match nvme_identify(&h, NVME_IDENTIFY_CNS_SPECIFIC_NAMESPACE) {
+                return match nvme_identify(h, NVME_IDENTIFY_CNS_SPECIFIC_NAMESPACE) {
                     Ok(ns) if ns.len() >= 128 => {
                         let nguid = hex(&ns[104..120]);
                         let eui = hex(&ns[120..128]);
@@ -365,13 +510,13 @@ fn cross_check(index: u32, bus: u32, serial: &str) -> Second {
                     }
                 };
             }
-            match nvme_identify(&h, NVME_IDENTIFY_CNS_CONTROLLER) {
+            match nvme_identify(h, NVME_IDENTIFY_CNS_CONTROLLER) {
                 // Identify Controller: SN is bytes 4..24.
                 Ok(id) => compare(serial, &[ascii_field(&id[4..24])]),
                 Err(e) => Second::NotChecked(format!("NVMe identify controller: {}", reason(&e))),
             }
         }
-        BUS_ATA | BUS_SATA => match ata_identify(&h, index) {
+        BUS_ATA | BUS_SATA => match ata_identify(h, index) {
             // IDENTIFY DEVICE: serial is words 10..19, bytes 20..40.
             Ok(id) => compare(serial, &ata_forms(&id[20..40])),
             Err(e) => Second::NotChecked(format!("ATA identify: {}", reason(&e))),
@@ -391,12 +536,14 @@ pub fn scan() -> Vec<Disk> {
         let (bus, model, serial) = match descriptor(&h) {
             Ok(d) => d,
             Err(e) => {
+                let why = format!("storage descriptor: {}", e.message());
                 out.push(Disk {
                     index,
                     bus: "unknown",
                     model: String::new(),
                     serial: None,
-                    second: Second::NotChecked(format!("storage descriptor: {}", e.message())),
+                    identify: Second::NotChecked(why.clone()),
+                    vpd: Second::NotChecked(why),
                 });
                 continue;
             }
@@ -413,16 +560,27 @@ pub fn scan() -> Vec<Disk> {
             }
             serial
         };
-        let second = match &serial {
-            Some(s) => cross_check(index, bus, s),
-            None => Second::NotChecked("the descriptor reports no serial".into()),
+        let none = || Second::NotChecked("the descriptor reports no serial".into());
+        let (identify, vpd) = match &serial {
+            None => (none(), none()),
+            Some(s) => match open(
+                &format!(r"\\.\PhysicalDrive{index}"),
+                GENERIC_READ.0 | GENERIC_WRITE.0,
+            ) {
+                Ok(h) => (cross_check(&h, index, bus, s), cross_check_vpd(&h, bus, s)),
+                Err(e) => {
+                    let why = format!("cannot open for pass-through: {}", reason(&e));
+                    (Second::NotChecked(why.clone()), Second::NotChecked(why))
+                }
+            },
         };
         out.push(Disk {
             index,
             bus: bus_name(bus),
             model,
             serial,
-            second,
+            identify,
+            vpd,
         });
     }
     out
@@ -485,5 +643,29 @@ mod tests {
         assert_eq!(eui_display("002538819150E3A1"), "0025_3881_9150_E3A1.");
         let s = "0025_3881_9150_E3A1.";
         assert_eq!(eui_display(&eui_form(s).unwrap()), s);
+    }
+
+    #[test]
+    fn vpd80_page() {
+        let mut d = vec![0x00, 0x80, 0x00, 6];
+        d.extend_from_slice(b"SN1234");
+        assert_eq!(parse_vpd80(&d, d.len()), Ok(&b"SN1234"[..]));
+        // Truncated transfer.
+        assert!(parse_vpd80(&d, 8).is_err());
+    }
+
+    #[test]
+    fn standard_inquiry_is_not_a_vpd80_page() {
+        // A removable USB stick that ignored EVPD: RMB set in byte 1, SPC
+        // version in byte 2, then vendor and product text.
+        let mut d = vec![0x00, 0x80, 0x06, 0x02, 0x1F, 0, 0, 0];
+        d.extend_from_slice(b"VENDOR  PRODUCT NAME    1.00");
+        assert!(parse_vpd80(&d, d.len()).is_err());
+    }
+
+    #[test]
+    fn vpd80_rejects_binary() {
+        let d = [0x00, 0x80, 0x00, 3, b'A', 0xFF, b'B'];
+        assert!(parse_vpd80(&d, d.len()).is_err());
     }
 }
